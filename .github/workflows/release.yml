@@ -1,0 +1,48 @@
+name: Compilar RankTemp
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compilar el ZIP
+        shell: powershell
+        run: .\RankTemp\Build-RankTemp.ps1 -IncludeSensorDriver
+
+      - name: Atestación de procedencia
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: RankTemp/dist/RankTemp-Windows-x64.zip
+
+      - name: Guardar el ZIP y los hashes
+        uses: actions/upload-artifact@v4
+        with:
+          name: RankTemp-Windows-x64
+          path: |
+            RankTemp/dist/RankTemp-Windows-x64.zip
+            RankTemp/dist/SHA256SUMS.txt
+
+      - name: Adjuntar a la versión publicada
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" RankTemp/dist/RankTemp-Windows-x64.zip RankTemp/dist/SHA256SUMS.txt --clobber
