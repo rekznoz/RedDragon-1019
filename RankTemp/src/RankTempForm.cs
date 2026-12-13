@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -13,14 +14,15 @@ namespace RankTemp
 {
     internal sealed class RankTempForm : Form
     {
-        private const string SettingsPath = @"Software\RankTemp";
+        private const string SettingsPath = Program.SettingsPath;
 
         private readonly RankTempDevice device = new RankTempDevice();
         private readonly SensorMonitor sensors = new SensorMonitor();
-        private readonly Timer timer = new Timer { Interval = 1000 };
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
         private readonly Stopwatch reconnectDelay = new Stopwatch();
         private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
         private readonly NotifyIcon trayIcon = new NotifyIcon();
+        private readonly ToolTip statusTip = new ToolTip();
         private readonly ComboBox ports = new DashboardComboBox
         {
             AccessibleName = "Puerto del Redragon 1019", Placeholder = "Seleccionar puerto"
@@ -55,6 +57,9 @@ namespace RankTemp
         private bool activationOffered;
         private bool restoringWindow;
         private bool startupSettingLoaded;
+        private bool trayHintShown;
+        private EventWaitHandle showEvent;
+        private RegisteredWaitHandle showWait;
         private string rememberedPort;
         private SensorReading[] temperatures = Array.Empty<SensorReading>();
         private SensorReading[] fans = Array.Empty<SensorReading>();
@@ -63,7 +68,8 @@ namespace RankTemp
         public RankTempForm(bool offerActivation, bool startInTray)
         {
             this.offerActivation = offerActivation;
-            startHidden = startInTray;
+            // A manual opening that started the scheduled task asks the tray instance to show its window.
+            startHidden = startInTray && !Program.ConsumeShowRequest();
             Text = "RankTemp · Redragon 1019";
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(856, 512);
@@ -86,7 +92,16 @@ namespace RankTemp
             };
             Resize += (sender, args) =>
             {
-                if (!restoringWindow && WindowState == FormWindowState.Minimized) Hide();
+                if (restoringWindow || WindowState != FormWindowState.Minimized) return;
+                Hide();
+                if (!trayHintShown)
+                {
+                    trayHintShown = true;
+                    trayIcon.ShowBalloonTip(5000, "RankTemp sigue activo",
+                        "La sincronización continúa desde la bandeja. Haz doble clic en el icono para abrir la ventana.",
+                        ToolTipIcon.Info);
+                    SaveSelections();
+                }
             };
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(28, 16, 28, 16), ColumnCount = 1 };
@@ -184,6 +199,7 @@ namespace RankTemp
             if (started || closeWhenIdle) return;
             started = true;
             trayIcon.Visible = true;
+            ListenForShowRequests();
             if (offerActivation && !activationOffered && SensorMonitor.HasBundledDriver && !SensorMonitor.DriverReady)
             {
                 activationOffered = true;
@@ -193,6 +209,29 @@ namespace RankTemp
             RefreshPorts();
             timer.Start();
             await PollAsync();
+        }
+
+        private void ListenForShowRequests()
+        {
+            // A second launch of RankTemp signals this event instead of showing "already open".
+            try
+            {
+                showEvent = Program.CreateShowEvent();
+                showWait = ThreadPool.RegisterWaitForSingleObject(showEvent, (state, timedOut) =>
+                {
+                    try { BeginInvoke(new Action(RestoreWindow)); }
+                    catch (InvalidOperationException) { /* The window is closing. */ }
+                }, null, Timeout.Infinite, false);
+            }
+            catch (Exception) { /* Without the event, a second launch shows its usual message. */ }
+        }
+
+        private void StopListeningForShowRequests()
+        {
+            if (showWait != null) showWait.Unregister(null);
+            if (showEvent != null) showEvent.Dispose();
+            showWait = null;
+            showEvent = null;
         }
 
         private void LoadStartupSetting()
@@ -206,13 +245,21 @@ namespace RankTemp
         private void ShowStartupState(StartupState state)
         {
             startup.Checked = state.Enabled;
-            startup.Enabled = elevated;
-            startupUpdate.Visible = elevated && state.CanUpdate;
+            startup.Enabled = true;
+            startupUpdate.Visible = state.CanUpdate;
         }
 
         private void ChangeStartupSetting()
         {
             bool enable = startup.Checked;
+            if (!elevated)
+            {
+                startup.Checked = !enable;
+                RelaunchElevatedHere(enable
+                    ? "Para activar el inicio con Windows, RankTemp se abrirá como administrador. Después vuelve a marcar la casilla."
+                    : "Para desactivar el inicio con Windows, RankTemp se abrirá como administrador. Después vuelve a desmarcar la casilla.");
+                return;
+            }
             if (enable && MessageBox.Show(this,
                 "RankTemp guardará una copia en Archivos de programa y la abrirá en la bandeja con permisos de administrador al iniciar sesión. ¿Quieres activarlo?",
                 "Iniciar RankTemp con Windows", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
@@ -238,6 +285,12 @@ namespace RankTemp
 
         private void UpdateStartupCopy()
         {
+            if (!elevated)
+            {
+                RelaunchElevatedHere("Para actualizar la copia de inicio, RankTemp se abrirá como administrador. " +
+                    "Después pulsa de nuevo «Actualizar copia de inicio».");
+                return;
+            }
             try
             {
                 UseWaitCursor = true;
@@ -272,6 +325,8 @@ namespace RankTemp
         {
             if (disposing)
             {
+                StopListeningForShowRequests();
+                statusTip.Dispose();
                 trayIcon.Dispose();
                 trayMenu.Dispose();
             }
@@ -281,11 +336,24 @@ namespace RankTemp
         private bool RefreshPorts()
         {
             var previous = ports.SelectedItem as PortChoice;
-            ports.Items.Clear();
             try
             {
                 var choices = RankTempDevice.ListPorts();
-                ports.Items.AddRange(choices);
+                var current = ports.Items.OfType<PortChoice>().ToArray();
+                bool changed = current.Length != choices.Length || current.Where((choice, index) =>
+                    choice.Name != choices[index].Name || choice.IsCh340 != choices[index].IsCh340).Any();
+                if (changed)
+                {
+                    // Rebuilding the list closes an open drop-down, so keep it while the ports are the same.
+                    ports.BeginUpdate();
+                    try
+                    {
+                        ports.Items.Clear();
+                        ports.Items.AddRange(choices);
+                    }
+                    finally { ports.EndUpdate(); }
+                }
+                else choices = current;
                 var selected = previous == null ? null : choices.FirstOrDefault(choice => choice.Name == previous.Name);
                 var candidates = choices.Where(choice => choice.IsCh340).ToArray();
                 ports.SelectedItem = candidates.FirstOrDefault(IsRememberedPort) ?? selected
@@ -295,7 +363,8 @@ namespace RankTemp
             }
             catch (Exception ex)
             {
-                SetStatus("No se pudieron leer los puertos · " + ex.Message, false);
+                ports.Items.Clear();
+                SetStatus("No se pudieron leer los puertos · " + ex.Message, false, ex);
                 return false;
             }
             finally { UpdateButtons(); }
@@ -337,7 +406,7 @@ namespace RankTemp
             catch (Exception ex)
             {
                 connected = false;
-                SetStatus("No se pudo abrir la conexión · " + ex.Message, false);
+                SetStatus("No se pudo abrir la conexión · " + Program.Describe(ex), false, ex);
             }
             finally
             {
@@ -369,7 +438,7 @@ namespace RankTemp
 
             SetStatus("Reconectando al 1019 · " + choice.Name, false);
             try { await ConnectAsync(choice); }
-            catch (Exception ex) { SetStatus("Reconexión pendiente · " + ex.Message, false); }
+            catch (Exception ex) { SetStatus("Reconexión pendiente · " + Program.Describe(ex), false, ex); }
         }
 
         private async Task PollAsync()
@@ -401,6 +470,7 @@ namespace RankTemp
                 temperatures = readings.Where(reading => reading.IsTemperature).ToArray();
                 fans = readings.Where(reading => !reading.IsTemperature).ToArray();
                 RefreshReadings(Visible);
+                UpdateTrayText();
                 if (connected)
                 {
                     float? temperature = rows[0].DisplayValue;
@@ -419,7 +489,7 @@ namespace RankTemp
                     {
                         connected = false;
                         reconnectDelay.Restart();
-                        SetStatus("Sincronización interrumpida · " + ex.Message, false);
+                        SetStatus("Sincronización interrumpida · " + Program.Describe(ex), false, ex);
                         if (!connectionPending && !closeWhenIdle) UpdateButtons();
                     }
                 }
@@ -440,10 +510,24 @@ namespace RankTemp
             if (sensorError != null) sensorStatus.Text = "No se pudieron leer los sensores · " + sensorError;
         }
 
-        private void SetStatus(string message, bool active)
+        private void SetStatus(string message, bool active, Exception detail = null)
         {
             connectionStatus.Text = "●  " + message;
             connectionStatus.ForeColor = active ? Theme.Accent : Theme.Muted;
+            // The status line is a single line, so the full text and the original error go in the tooltip.
+            statusTip.SetToolTip(connectionStatus, detail == null || detail.Message == message
+                ? message : message + Environment.NewLine + detail.Message);
+            UpdateTrayText();
+        }
+
+        private void UpdateTrayText()
+        {
+            string text = "RankTemp · " + (connected ? (synchronizing ? "Sincronizando" : "Conectado") :
+                rememberedPort != null ? "Reconectando" : "Sin conexión");
+            float? temperature = rows[0].DisplayValue;
+            if (connected && temperature.HasValue) text += " · " + temperature.Value.ToString("0.0") + " °C";
+            // NotifyIcon.Text rejects more than 63 characters.
+            trayIcon.Text = text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
         private void UpdateButtons()
@@ -494,6 +578,7 @@ namespace RankTemp
                 {
                     if (key == null) return;
                     activationOffered = Equals(key.GetValue("ActivationOffered"), 1);
+                    trayHintShown = Equals(key.GetValue("TrayHintShown"), 1);
                     rememberedPort = key.GetValue("RememberedPort") as string;
                     foreach (var row in rows)
                     {
@@ -513,6 +598,7 @@ namespace RankTemp
                 using (var key = Registry.CurrentUser.CreateSubKey(SettingsPath))
                 {
                     if (activationOffered) key.SetValue("ActivationOffered", 1);
+                    if (trayHintShown) key.SetValue("TrayHintShown", 1);
                     if (rememberedPort == null) key.DeleteValue("RememberedPort", false);
                     else key.SetValue("RememberedPort", rememberedPort);
                     foreach (var row in rows)
@@ -554,11 +640,18 @@ namespace RankTemp
                     MessageBoxDefaultButton.Button2) != DialogResult.OK)
                 return;
 
+            if (!needsDriver)
+            {
+                // Prefer the scheduled task or the protected copy over this folder.
+                SaveSelections();
+                if (Program.OpenWithSensorAccess(this, true)) Close();
+                return;
+            }
+
             try
             {
                 SaveSelections();
-                var start = new ProcessStartInfo(Application.ExecutablePath,
-                    needsDriver ? Program.InstallDriverArgument : Program.ReopenArgument)
+                var start = new ProcessStartInfo(Application.ExecutablePath, Program.InstallDriverArgument)
                 {
                     UseShellExecute = !elevated,
                     Verb = elevated ? "" : "runas"
@@ -571,6 +664,28 @@ namespace RankTemp
                 if (ex.NativeErrorCode != 1223) MessageBox.Show(this, ex.Message, "RankTemp · Activar sensores");
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "RankTemp · Activar sensores"); }
+        }
+
+        private void RelaunchElevatedHere(string explanation)
+        {
+            if (MessageBox.Show(this, explanation, "RankTemp", MessageBoxButtons.OKCancel, MessageBoxIcon.Information)
+                != DialogResult.OK)
+                return;
+            try
+            {
+                SaveSelections();
+                var start = new ProcessStartInfo(Application.ExecutablePath, Program.ReopenArgument)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                using (Process.Start(start)) { }
+                Close();
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (ex.NativeErrorCode != 1223) MessageBox.Show(this, ex.Message, "RankTemp");
+            }
         }
 
         private static void Add(TableLayoutPanel panel, Control control, int height)
@@ -603,6 +718,11 @@ namespace RankTemp
             button.FlatAppearance.BorderColor = Theme.Border;
             button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(162, 244, 220) : Theme.Border;
             return button;
+        }
+
+        private sealed class MissingSensor
+        {
+            public override string ToString() { return "Sensor guardado · no disponible"; }
         }
 
         private sealed class SensorRow
@@ -653,7 +773,7 @@ namespace RankTemp
                 selector.SelectedIndex = 0;
                 selector.SelectedIndexChanged += (sender, args) =>
                 {
-                    if (refreshing) return;
+                    if (refreshing || selector.SelectedItem is MissingSensor) return;
                     var selected = selector.SelectedItem as SensorReading;
                     SensorId = selected == null ? "" : selected.Id;
                 };
@@ -677,13 +797,17 @@ namespace RankTemp
                 reading = index < 0 ? null : choices[index].Value;
                 if (!render) return;
 
-                bool rebuild = selector.Items.Count != choices.Length + 1;
+                // A saved sensor that is not reported right now stays assigned, and the list says so.
+                bool missing = index < 0 && !string.IsNullOrEmpty(SensorId);
+                int expectedCount = choices.Length + 1 + (missing ? 1 : 0);
+                bool rebuild = selector.Items.Count != expectedCount ||
+                    (missing && !(selector.Items[expectedCount - 1] is MissingSensor));
                 for (int item = 0; !rebuild && item < choices.Length; item++)
                 {
-                    var previous = (SensorReading)selector.Items[item + 1];
-                    rebuild = previous.Id != choices[item].Id || previous.Name != choices[item].Name;
+                    var previous = selector.Items[item + 1] as SensorReading;
+                    rebuild = previous == null || previous.Id != choices[item].Id || previous.Name != choices[item].Name;
                 }
-                int selectedIndex = index + 1;
+                int selectedIndex = missing ? expectedCount - 1 : index + 1;
                 if (rebuild || selector.SelectedIndex != selectedIndex)
                 {
                     refreshing = true;
@@ -695,6 +819,7 @@ namespace RankTemp
                             selector.Items.Clear();
                             selector.Items.Add("Sin asignar");
                             selector.Items.AddRange(choices);
+                            if (missing) selector.Items.Add(new MissingSensor());
                         }
                         selector.SelectedIndex = selectedIndex;
                     }
