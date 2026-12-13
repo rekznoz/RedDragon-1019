@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.PawnIo;
 
@@ -30,6 +29,9 @@ namespace RankTemp
     internal sealed class SensorMonitor : IDisposable
     {
         private Computer computer;
+        private int failures;
+        private DateTime retryAt;
+        private string lastError;
         private const string SetupHash = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032";
         private static readonly string SetupPath = Path.Combine(
             AppDomain.CurrentDomain.BaseDirectory, "controlador", "PawnIO_setup.exe");
@@ -43,15 +45,22 @@ namespace RankTemp
 
         public static int InstallDriver()
         {
-            using (var installer = File.OpenRead(SetupPath))
-            using (var sha256 = SHA256.Create())
+            // Verify the bytes in memory and run them from a folder that only administrators can modify,
+            // so neither the installer nor a DLL placed next to it can be swapped after the check.
+            byte[] installer = File.ReadAllBytes(SetupPath);
+            if (WindowsStartup.Sha256(installer) != SetupHash)
+                throw new IOException("El controlador incluido no coincide con el original.");
+
+            string folder = WindowsStartup.CreateProtectedFolder("PawnIO-instalador");
+            string setupPath = Path.Combine(folder, "PawnIO_setup.exe");
+            try
             {
-                var hash = BitConverter.ToString(sha256.ComputeHash(installer)).Replace("-", "");
-                if (hash != SetupHash) throw new IOException("El controlador incluido no coincide con el original.");
-                using (var setup = Process.Start(new ProcessStartInfo(SetupPath, "-install -silent")
+                WindowsStartup.WriteProtectedFile(setupPath, installer);
+                using (var setup = Process.Start(new ProcessStartInfo(setupPath, "-install -silent")
                 {
                     UseShellExecute = false,
-                    CreateNoWindow = true
+                    CreateNoWindow = true,
+                    WorkingDirectory = folder
                 }))
                 {
                     if (setup == null) throw new IOException("No se pudo iniciar la instalación del controlador.");
@@ -59,10 +68,21 @@ namespace RankTemp
                     return setup.ExitCode;
                 }
             }
+            finally
+            {
+                try { Directory.Delete(folder, true); }
+                catch (IOException) { /* A later installation overwrites it. */ }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         public SensorReading[] Read()
         {
+            // Opening LibreHardwareMonitor enumerates the hardware and loads the PawnIO modules. After a
+            // failure, wait longer between attempts instead of reopening it every second.
+            if (computer == null && failures > 0 && DateTime.UtcNow < retryAt)
+                throw new IOException(lastError);
+
             try
             {
                 if (computer == null)
@@ -73,15 +93,24 @@ namespace RankTemp
 
                 var readings = new List<SensorReading>();
                 foreach (IHardware hardware in computer.Hardware) ReadHardware(hardware, readings);
+                failures = 0;
                 return readings.OrderBy(sensor => sensor.Name, StringComparer.CurrentCultureIgnoreCase)
                     .ThenBy(sensor => sensor.Id, StringComparer.Ordinal).ToArray();
             }
-            catch
+            catch (Exception ex)
             {
+                lastError = ex.Message;
+                retryAt = DateTime.UtcNow + RetryDelay(++failures);
                 try { Dispose(); }
                 catch (Exception) { /* Keep the original sensor error. */ }
                 throw;
             }
+        }
+
+        internal static TimeSpan RetryDelay(int failures)
+        {
+            int[] seconds = { 2, 5, 15, 30, 60 };
+            return TimeSpan.FromSeconds(seconds[Math.Min(Math.Max(failures, 1), seconds.Length) - 1]);
         }
 
         private static void ReadHardware(IHardware hardware, List<SensorReading> readings)
