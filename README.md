@@ -34,7 +34,9 @@ Las tres lecturas se han probado en un **Ryzen 7 5700X** con una **ASRock B450M-
 
 - **Minimizar** envía RankTemp a la bandeja. Haz doble clic en su icono junto al reloj para restaurar la ventana o usa **Salir** para cerrar la aplicación.
 - Si cierras RankTemp con el 1019 conectado, volverá a buscarlo en el mismo puerto al abrirlo. **Desconectar** borra el puerto recordado y **Cancelar** detiene los reintentos.
-- **Iniciar RankTemp con Windows** crea una tarea para tu cuenta y guarda una copia de la aplicación en Archivos de programa. Al iniciar sesión, RankTemp abre en la bandeja y usa la configuración guardada. Desmarca la casilla para eliminar la tarea.
+- **Iniciar RankTemp con Windows** crea una tarea para tu cuenta y guarda una copia protegida de la aplicación en Archivos de programa. Al iniciar sesión, RankTemp abre en la bandeja y usa la configuración guardada. Desmarca la casilla para eliminar la tarea.
+- Con el inicio con Windows activo, al abrir RankTemp se usa esa tarea, así que tiene acceso a los sensores sin volver a mostrar el aviso de administrador. Si RankTemp ya está en la bandeja, abrirlo de nuevo muestra su ventana.
+- Sin el inicio con Windows, RankTemp abre sin permisos de administrador. Pulsa **Abrir RankTemp como administrador** cuando necesites los sensores que lo requieren. RankTemp ya no se eleva por su cuenta desde la carpeta del ZIP, porque otros programas de tu usuario podrían modificar esa carpeta.
 
 ## Actualización
 
@@ -64,7 +66,9 @@ Ejecuta este comando en PowerShell desde la raíz del repositorio.
 .\RankTemp\Build-RankTemp.ps1 -IncludeSensorDriver
 ```
 
-El script usa el compilador de .NET Framework, descarga las versiones fijadas de las dependencias y comprueba sus hashes SHA-256. El resultado se guarda en `RankTemp/dist/RankTemp-Windows-x64.zip`. El parámetro `-IncludeSensorDriver` añade el instalador de PawnIO al paquete.
+El script usa el compilador de .NET Framework, descarga las versiones fijadas de las dependencias y comprueba sus hashes SHA-256. El resultado se guarda en `RankTemp/dist/RankTemp-Windows-x64.zip`, junto a `SHA256SUMS.txt` con su hash. El parámetro `-IncludeSensorDriver` añade el instalador de PawnIO al paquete.
+
+Al publicar una versión en GitHub, el flujo `.github/workflows/release.yml` compila el ZIP en Windows, adjunta el ZIP y `SHA256SUMS.txt` a la versión y genera una atestación de procedencia. Puedes comprobar una descarga con `gh attestation verify RankTemp-Windows-x64.zip --repo rekznoz/RedDragon-1019`.
 
 - [Código de la aplicación](RankTemp/src)
 - [Documentación del protocolo y pruebas de conexión](RankTemp/README.md)
