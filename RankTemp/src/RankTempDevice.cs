@@ -24,6 +24,11 @@ namespace RankTemp
         }
     }
 
+    internal sealed class DeviceResponseException : IOException
+    {
+        public DeviceResponseException(string message) : base(message) { }
+    }
+
     internal sealed class RankTempDevice : IDisposable
     {
         private SerialPort port;
@@ -58,8 +63,9 @@ namespace RankTemp
             var candidate = new SerialPort(name, 115200, Parity.None, 8, StopBits.One)
             {
                 Handshake = Handshake.None,
-                ReadTimeout = 2000,
-                WriteTimeout = 2000
+                // The 1019 answers in under 5 ms. A short timeout keeps a stalled port from blocking each cycle.
+                ReadTimeout = 1000,
+                WriteTimeout = 1000
             };
 
             try
@@ -106,10 +112,14 @@ namespace RankTemp
 
         private static void Exchange(SerialPort port, byte[] message, int expected)
         {
+            if (port == null) throw new InvalidOperationException("El puerto no está abierto.");
+            // Drop late or stray bytes so each frame is matched with its own reply.
+            port.DiscardInBuffer();
             port.Write(message, 0, message.Length);
             int response = port.ReadByte();
             if (response != expected)
-                throw new IOException(string.Format("Respuesta {0:X2}. Se esperaba {1:X2}.", response, expected));
+                throw new DeviceResponseException(string.Format(
+                    "Respuesta inesperada del 1019 ({0:X2}). Se esperaba {1:X2}.", response, expected));
         }
 
         public void Dispose()
