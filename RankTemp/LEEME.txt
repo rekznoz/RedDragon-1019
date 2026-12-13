@@ -26,8 +26,10 @@ la refrigeración. Selecciona «Sin asignar» si la placa no expone sus RPM.
 Si RankTemp ofrece activar los sensores al abrirlo, acepta la instalación
 del controlador y el aviso de administrador de Windows. RankTemp volverá
 a abrirse al terminar. Si lo pospones, puedes usar «Activar sensores».
-En las siguientes aperturas, RankTemp solicitará el permiso de
-administrador si lo necesita para leer los sensores con PawnIO.
+Con el inicio con Windows activo, RankTemp se abre con acceso a los
+sensores sin volver a pedir permiso. Si no lo usas, RankTemp abre sin
+permisos de administrador. Pulsa «Abrir RankTemp como administrador»
+cuando necesites los sensores que lo requieren.
 
 Requisitos: Windows x64 y .NET Framework 4.7.2 o posterior.
 RankTemp usa LibreHardwareMonitorLib 0.9.6. Código fuente y licencia:
