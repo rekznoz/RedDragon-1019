@@ -19,7 +19,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Compilar el ZIP
         shell: powershell
@@ -27,12 +27,12 @@ jobs:
 
       - name: Atestación de procedencia
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest@v4
         with:
           subject-path: RankTemp/dist/RankTemp-Windows-x64.zip
 
       - name: Guardar el ZIP y los hashes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RankTemp-Windows-x64
           path: |
