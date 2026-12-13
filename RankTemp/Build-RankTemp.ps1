@@ -33,8 +33,16 @@ try {
     foreach ($name in $libraries) {
         Copy-Item -LiteralPath (Join-Path $libraryFolder "$name.dll") -Destination $appFolder
     }
-    foreach ($name in @('LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
-        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v$version/$name" -OutFile (Join-Path $notices $name)
+    $noticeHashes = @{
+        'LICENSE' = '1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5'
+        'THIRD-PARTY-NOTICES.txt' = 'a60d5ee62f4d700caff38566f42874d554b8b530437c72804fb28b958cfbda9b'
+    }
+    foreach ($name in $noticeHashes.Keys) {
+        $notice = Join-Path $notices $name
+        Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/LibreHardwareMonitor/LibreHardwareMonitor/v$version/$name" -OutFile $notice
+        if ((Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash -ne $noticeHashes[$name]) {
+            throw "El SHA-256 de $name no coincide con el publicado."
+        }
     }
 
     if ($IncludeSensorDriver) {
@@ -58,7 +66,10 @@ try {
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $package = Join-Path $dist 'RankTemp-Windows-x64.zip'
     Compress-Archive -LiteralPath $appFolder -DestinationPath $package -Force
+    $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$packageHash  RankTemp-Windows-x64.zip" | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
     Write-Host "ZIP generado en $package"
+    Write-Host "SHA-256: $packageHash"
 } finally {
     $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
     if ([IO.Path]::GetDirectoryName($resolvedStage) -eq $tempRoot.TrimEnd('\') -and
